@@ -19,6 +19,8 @@
 
 #include <folly/json.h>
 #include <gtest/gtest.h>
+#include <filesystem>
+#include <fstream>
 
 #include "memory/VeloxColumnarBatch.h"
 #include "utils/ConfigExtractor.h"
@@ -145,7 +147,7 @@ TEST_F(VeloxIcebergWriteTest, writesDataWithDefaultDescriptor) {
   EXPECT_EQ(folly::parseJson(commitMessages[0])["content"].asString(), "DATA");
 }
 
-TEST_F(VeloxIcebergWriteTest, normalizesSparkUpdateAndWritesMixedDataAndDeletionVector) {
+TEST_F(VeloxIcebergWriteTest, writesSplitUpdateAndInsert) {
   const auto dataType = ROW({"id", "name"}, {BIGINT(), VARCHAR()});
   IcebergNativeWriteOptions options;
   options.writeMode = IcebergWriteMode::kMerge;
@@ -156,9 +158,9 @@ TEST_F(VeloxIcebergWriteTest, normalizesSparkUpdateAndWritesMixedDataAndDeletion
   auto writer = makeWriter(dataType, tmpDir_->getPath(), options);
   const auto referencedDataFile = tmpDir_->getPath() + "/existing.parquet";
   auto input = makeMutationInput(
-      {2, 3, 4, 1},
+      {1, 3, 4, 1},
       {10, 20, 25, 30},
-      {StringView("updated"), StringView("inserted"), StringView("reinserted"), StringView("ignored")},
+      {StringView("ignored"), StringView("inserted"), StringView("updated"), StringView("ignored")},
       {StringView(referencedDataFile), std::nullopt, std::nullopt, StringView(referencedDataFile)},
       {5, std::nullopt, std::nullopt, 7});
 
@@ -168,7 +170,7 @@ TEST_F(VeloxIcebergWriteTest, normalizesSparkUpdateAndWritesMixedDataAndDeletion
   ASSERT_EQ(commitMessages.size(), 2);
   const auto dataCommit = findCommitMessage(commitMessages, "DATA");
   ASSERT_FALSE(dataCommit.isNull());
-  EXPECT_EQ(dataCommit["metrics"]["recordCount"].asInt(), 3);
+  EXPECT_EQ(dataCommit["metrics"]["recordCount"].asInt(), 2);
   const auto deletionCommit = findCommitMessage(commitMessages, "POSITION_DELETES");
   ASSERT_FALSE(deletionCommit.isNull());
   EXPECT_EQ(deletionCommit["fileFormat"].asString(), "PUFFIN");
@@ -176,6 +178,31 @@ TEST_F(VeloxIcebergWriteTest, normalizesSparkUpdateAndWritesMixedDataAndDeletion
   EXPECT_EQ(deletionCommit["metrics"]["recordCount"].asInt(), 2);
   EXPECT_GT(deletionCommit["contentOffset"].asInt(), 0);
   EXPECT_GT(deletionCommit["contentSizeInBytes"].asInt(), 0);
+}
+
+TEST_F(VeloxIcebergWriteTest, removesUncommittedPuffinOnFailure) {
+  const auto dir = tmpDir_->getPath();
+  const auto first = dir + "/data.parquet";
+  // A regular file cannot be the parent directory for the second Puffin.
+  std::ofstream(first).close();
+  const auto second = first + "/other.parquet";
+  IcebergNativeWriteOptions options;
+  options.writeMode = IcebergWriteMode::kDeletionVector;
+  options.operationColumnIndex = 0;
+  options.filePathColumnIndex = 1;
+  options.rowPositionColumnIndex = 2;
+  auto writer = makeWriter(ROW({"id"}, {BIGINT()}), dir, options);
+  auto input = makeRowVector(
+      {makeFlatVector<int32_t>({1, 1}),
+       makeFlatVector<StringView>({StringView(first), StringView(second)}),
+       makeFlatVector<int64_t>({1, 2})});
+  writer->write(VeloxColumnarBatch(input));
+  EXPECT_THROW(writer->commit(), std::exception);
+  writer->abort();
+  EXPECT_TRUE(std::filesystem::exists(first));
+  for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+    EXPECT_NE(entry.path().extension(), ".puffin");
+  }
 }
 
 TEST_F(VeloxIcebergWriteTest, seedsAndUnionsExistingDeletionVector) {
@@ -201,13 +228,14 @@ TEST_F(VeloxIcebergWriteTest, seedsAndUnionsExistingDeletionVector) {
   ASSERT_EQ(firstCommit["metrics"]["recordCount"].asInt(), 2);
 
   IcebergNativeWriteOptions secondOptions = firstOptions;
-  secondOptions.existingDeletionVectors.push_back(
-      {referencedDataFile,
-       firstCommit["path"].asString(),
-       firstCommit["contentOffset"].asInt(),
-       firstCommit["contentSizeInBytes"].asInt(),
-       firstCommit["metrics"]["recordCount"].asInt(),
-       firstCommit["fileSizeInBytes"].asInt()});
+  secondOptions.existingDeletionVectors.emplace(
+      referencedDataFile,
+      ExistingDeletionVector{
+          firstCommit["path"].asString(),
+          firstCommit["contentOffset"].asInt(),
+          firstCommit["contentSizeInBytes"].asInt(),
+          firstCommit["metrics"]["recordCount"].asInt(),
+          firstCommit["fileSizeInBytes"].asInt()});
   auto secondWriter = makeWriter(dataType, tmpDir_->getPath(), secondOptions);
   auto secondInput = makeRowVector(
       {"operation", "file_path", "pos"},

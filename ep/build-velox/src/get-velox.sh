@@ -229,6 +229,9 @@ apply_provided_velox_patch \
   "https://github.com/velox-foundation/velox/commit/e94d8b0fefcc7a72e1d74adb3f3859ac36fbbc3c.patch" \
   --include=velox/connectors/hive/iceberg/IcebergSplitReader.cpp
 
+# Remove once Velox cleans up partial Puffin files on failed finish().
+git -C "$VELOX_HOME" apply "$CURRENT_DIR/iceberg-dv-cleanup.patch"
+
 if [[ -n "$UPSTREAM_VELOX_PR_ID" ]]; then
   apply_provided_velox_patch \
     "https://patch-diff.githubusercontent.com/raw/facebookincubator/velox/pull/$UPSTREAM_VELOX_PR_ID.patch"

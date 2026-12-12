@@ -27,20 +27,9 @@
 
 namespace gluten {
 
-enum class IcebergWriteMode {
-  kData,
-  kDeletionVector,
-  kMerge,
-};
-
-struct IcebergExistingDeletionVectorInfo {
-  std::string referencedDataFile;
-  std::string puffinPath;
-  int64_t contentOffset{0};
-  int64_t contentLength{0};
-  int64_t recordCount{0};
-  int64_t fileSizeInBytes{0};
-};
+using IcebergWriteMode = facebook::velox::connector::hive::iceberg::IcebergInsertTableHandle::WriteKind;
+using ExistingDeletionVector =
+    facebook::velox::connector::hive::iceberg::IcebergInsertTableHandle::ExistingDeletionVector;
 
 struct IcebergNativeWriteOptions {
   IcebergWriteMode writeMode{IcebergWriteMode::kData};
@@ -48,7 +37,7 @@ struct IcebergNativeWriteOptions {
   std::optional<facebook::velox::column_index_t> operationColumnIndex;
   std::optional<facebook::velox::column_index_t> filePathColumnIndex;
   std::optional<facebook::velox::column_index_t> rowPositionColumnIndex;
-  std::vector<IcebergExistingDeletionVectorInfo> existingDeletionVectors;
+  std::unordered_map<std::string, ExistingDeletionVector> existingDeletionVectors;
 };
 
 struct WriteStats {
@@ -102,6 +91,8 @@ class IcebergWriter {
   std::unique_ptr<facebook::velox::connector::ConnectorQueryCtx> connectorQueryCtx_;
 
   IcebergNativeWriteOptions writeOptions_;
+  facebook::velox::RowTypePtr sinkInputType_;
+  bool inputValidated_{false};
   const int32_t partitionSpecId_;
   std::unique_ptr<facebook::velox::connector::DataSink> dataSink_;
 

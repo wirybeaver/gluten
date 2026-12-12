@@ -27,7 +27,6 @@
 #include "config/VeloxConfig.h"
 #include "utils/ConfigExtractor.h"
 #include "velox/common/base/Exceptions.h"
-#include "velox/common/base/Nulls.h"
 #include "velox/connectors/hive/iceberg/IcebergDataSink.h"
 #include "velox/connectors/hive/iceberg/IcebergDeletionVectorSink.h"
 #include "velox/connectors/hive/iceberg/IcebergMergeSink.h"
@@ -179,107 +178,10 @@ std::shared_ptr<IcebergInsertTableHandle> createIcebergInsertTableHandle(
       fileNameGenerator);
 }
 
-IcebergInsertTableHandle::WriteKind toVeloxWriteKind(gluten::IcebergWriteMode writeMode) {
-  switch (writeMode) {
-    case gluten::IcebergWriteMode::kData:
-      return IcebergInsertTableHandle::WriteKind::kData;
-    case gluten::IcebergWriteMode::kDeletionVector:
-      return IcebergInsertTableHandle::WriteKind::kDeletionVector;
-    case gluten::IcebergWriteMode::kMerge:
-      return IcebergInsertTableHandle::WriteKind::kMerge;
-  }
-  VELOX_UNREACHABLE("Unknown Iceberg write mode");
-}
-
-std::unordered_map<std::string, IcebergInsertTableHandle::ExistingDeletionVector> toVeloxExistingDeletionVectors(
-    const std::vector<gluten::IcebergExistingDeletionVectorInfo>& descriptors) {
-  std::unordered_map<std::string, IcebergInsertTableHandle::ExistingDeletionVector> result;
-  result.reserve(descriptors.size());
-  for (const auto& descriptor : descriptors) {
-    result.emplace(
-        descriptor.referencedDataFile,
-        IcebergInsertTableHandle::ExistingDeletionVector{
-            descriptor.puffinPath,
-            descriptor.contentOffset,
-            descriptor.contentLength,
-            descriptor.recordCount,
-            descriptor.fileSizeInBytes});
-  }
-  return result;
-}
-
+// Spark's RowDeltaUtils operation codes. Iceberg requests UPDATE as DELETE + INSERT.
 constexpr int32_t kSparkDeleteOperation = 1;
-constexpr int32_t kSparkUpdateOperation = 2;
 constexpr int32_t kSparkInsertOperation = 3;
 constexpr int32_t kSparkReinsertOperation = 4;
-
-struct NormalizedOperation {
-  vector_size_t sourceRow;
-  int8_t operation;
-  bool insertFromUpdate;
-};
-
-std::vector<NormalizedOperation> normalizeSparkOperations(const RowVectorPtr& input, column_index_t operationChannel) {
-  const auto& operationVector = input->childAt(operationChannel);
-  SelectivityVector rows(input->size());
-  DecodedVector operations(*operationVector, rows);
-  std::vector<NormalizedOperation> normalized;
-  normalized.reserve(input->size() * 2);
-  for (vector_size_t row = 0; row < input->size(); ++row) {
-    const auto operation = operations.valueAt<int32_t>(row);
-    switch (operation) {
-      case kSparkDeleteOperation:
-        normalized.push_back({row, IcebergMergeSink::kDeleteOperationNumber, false});
-        break;
-      case kSparkUpdateOperation:
-        normalized.push_back({row, IcebergMergeSink::kDeleteOperationNumber, false});
-        normalized.push_back({row, IcebergMergeSink::kInsertOperationNumber, true});
-        break;
-      case kSparkInsertOperation:
-      case kSparkReinsertOperation:
-        normalized.push_back({row, IcebergMergeSink::kInsertOperationNumber, false});
-        break;
-      default:
-        VELOX_USER_FAIL("Unsupported Spark row operation {} at row {}", operation, row);
-    }
-  }
-  return normalized;
-}
-
-std::vector<column_index_t> resolveDataChannels(
-    const RowTypePtr& inputType,
-    const RowTypePtr& dataType,
-    const gluten::IcebergNativeWriteOptions& options) {
-  std::vector<column_index_t> channels = options.dataColumnIndices;
-  if (channels.empty()) {
-    VELOX_USER_CHECK_EQ(
-        inputType->size(),
-        dataType->size(),
-        "Data write input has {} columns but the Iceberg data schema has {}; provide explicit data column indices",
-        inputType->size(),
-        dataType->size());
-    channels.resize(dataType->size());
-    std::iota(channels.begin(), channels.end(), 0);
-  }
-  VELOX_USER_CHECK_EQ(
-      channels.size(), dataType->size(), "Expected {} data column indices, got {}", dataType->size(), channels.size());
-  for (size_t i = 0; i < channels.size(); ++i) {
-    const auto channel = channels[i];
-    VELOX_USER_CHECK_LT(channel, inputType->size(), "Data column index {} is out of range", channel);
-    VELOX_USER_CHECK(
-        inputType->childAt(channel)->equivalent(*dataType->childAt(i)),
-        "Data column {} type {} does not match Iceberg column {} type {}",
-        channel,
-        inputType->childAt(channel)->toString(),
-        i,
-        dataType->childAt(i)->toString());
-  }
-  return channels;
-}
-
-RowTypePtr mergeRowIdType() {
-  return ROW({"file_path", "pos", "spec_id", "partition_data"}, {VARCHAR(), BIGINT(), INTEGER(), VARCHAR()});
-}
 
 RowTypePtr normalizedMergeType(const RowTypePtr& dataType) {
   auto outputNames = dataType->names();
@@ -288,24 +190,10 @@ RowTypePtr normalizedMergeType(const RowTypePtr& dataType) {
   outputNames.emplace_back("insert_from_update");
   auto outputTypes = dataType->children();
   outputTypes.emplace_back(TINYINT());
-  outputTypes.emplace_back(mergeRowIdType());
+  outputTypes.emplace_back(
+      ROW({"file_path", "pos", "spec_id", "partition_data"}, {VARCHAR(), BIGINT(), INTEGER(), VARCHAR()}));
   outputTypes.emplace_back(TINYINT());
   return ROW(std::move(outputNames), std::move(outputTypes));
-}
-
-RowVectorPtr selectDataColumns(
-    const RowVectorPtr& input,
-    const RowTypePtr& dataType,
-    const gluten::IcebergNativeWriteOptions& options,
-    memory::MemoryPool* pool) {
-  const auto inputType = asRowType(input->type());
-  auto channels = resolveDataChannels(inputType, dataType, options);
-  std::vector<VectorPtr> children;
-  children.reserve(channels.size());
-  for (auto channel : channels) {
-    children.push_back(input->childAt(channel));
-  }
-  return std::make_shared<RowVector>(pool, dataType, input->nulls(), input->size(), std::move(children));
 }
 
 void validateMutationInput(const RowTypePtr& inputType, const gluten::IcebergNativeWriteOptions& options) {
@@ -319,82 +207,52 @@ void validateMutationInput(const RowTypePtr& inputType, const gluten::IcebergNat
   VELOX_USER_CHECK(inputType->childAt(*options.rowPositionColumnIndex)->isBigint(), "Row position must be BIGINT");
 }
 
-RowVectorPtr normalizeDeletionVectorInput(
-    const RowVectorPtr& input,
-    const gluten::IcebergNativeWriteOptions& options,
-    memory::MemoryPool* pool) {
-  const auto inputType = asRowType(input->type());
-  validateMutationInput(inputType, options);
-  return std::make_shared<RowVector>(
-      pool,
-      ROW({"file_path", "pos"}, {VARCHAR(), BIGINT()}),
-      input->nulls(),
-      input->size(),
-      std::vector<VectorPtr>{
-          input->childAt(*options.filePathColumnIndex), input->childAt(*options.rowPositionColumnIndex)});
-}
-
 RowVectorPtr normalizeMergeInput(
     const RowVectorPtr& input,
-    const RowTypePtr& dataType,
+    const RowTypePtr& sinkType,
     const gluten::IcebergNativeWriteOptions& options,
     int32_t partitionSpecId,
     memory::MemoryPool* pool) {
-  const auto inputType = asRowType(input->type());
-  validateMutationInput(inputType, options);
-  const auto dataChannels = resolveDataChannels(inputType, dataType, options);
-  const auto operations = normalizeSparkOperations(input, *options.operationColumnIndex);
-  const auto outputSize = static_cast<vector_size_t>(operations.size());
-  if (outputSize == 0) {
-    return BaseVector::create<RowVector>(normalizedMergeType(dataType), 0, pool);
-  }
-  auto indices = AlignedBuffer::allocate<vector_size_t>(outputSize, pool);
-  auto* rawIndices = indices->asMutable<vector_size_t>();
-  auto dataNulls = allocateNulls(outputSize, pool);
-  auto rowIdNulls = allocateNulls(outputSize, pool);
-  auto* rawDataNulls = dataNulls->asMutable<uint64_t>();
-  auto* rawRowIdNulls = rowIdNulls->asMutable<uint64_t>();
-  auto operationVector = BaseVector::create(TINYINT(), outputSize, pool);
-  auto insertFromUpdateVector = BaseVector::create(TINYINT(), outputSize, pool);
-  auto* rawOperation = operationVector->asFlatVector<int8_t>();
-  auto* rawInsertFromUpdate = insertFromUpdateVector->asFlatVector<int8_t>();
-  for (vector_size_t outputRow = 0; outputRow < outputSize; ++outputRow) {
-    const auto& operation = operations[outputRow];
-    rawIndices[outputRow] = operation.sourceRow;
-    const bool isDelete = operation.operation == IcebergMergeSink::kDeleteOperationNumber;
-    bits::setNull(rawDataNulls, outputRow, isDelete);
-    bits::setNull(rawRowIdNulls, outputRow, !isDelete);
-    rawOperation->set(outputRow, operation.operation);
-    rawInsertFromUpdate->set(outputRow, operation.insertFromUpdate ? 1 : 0);
+  const auto size = input->size();
+  DecodedVector operations(*input->childAt(*options.operationColumnIndex));
+  auto operation = BaseVector::create<FlatVector<int8_t>>(TINYINT(), size, pool);
+  auto reinsert = BaseVector::create<FlatVector<int8_t>>(TINYINT(), size, pool);
+  for (vector_size_t row = 0; row < size; ++row) {
+    const auto op = operations.valueAt<int32_t>(row);
+    switch (op) {
+      case kSparkDeleteOperation:
+        operation->set(row, IcebergMergeSink::kDeleteOperationNumber);
+        break;
+      case kSparkInsertOperation:
+      case kSparkReinsertOperation:
+        operation->set(row, IcebergMergeSink::kInsertOperationNumber);
+        break;
+      default:
+        VELOX_USER_FAIL("Unsupported Spark row operation {} at row {}", op, row);
+    }
+    reinsert->set(row, op == kSparkReinsertOperation);
   }
 
-  std::vector<VectorPtr> outputChildren;
-  outputChildren.reserve(dataChannels.size() + 3);
-  for (auto channel : dataChannels) {
-    outputChildren.push_back(BaseVector::wrapInDictionary(dataNulls, indices, outputSize, input->childAt(channel)));
+  // IcebergMergeSink selects rows by operation. Share the original columns with both sub-sinks.
+  std::vector<VectorPtr> children;
+  children.reserve(sinkType->size());
+  for (auto channel : options.dataColumnIndices) {
+    children.push_back(input->childAt(channel));
   }
-  auto filePath =
-      BaseVector::wrapInDictionary(nullptr, indices, outputSize, input->childAt(*options.filePathColumnIndex));
-  auto rowPosition =
-      BaseVector::wrapInDictionary(nullptr, indices, outputSize, input->childAt(*options.rowPositionColumnIndex));
-  // Gluten restores each deleted file's partition from the scan metadata when
-  // building the Iceberg task commit, so the native partition JSON is unused.
-  auto rowId = std::make_shared<RowVector>(
+  children.push_back(std::move(operation));
+  // Gluten restores the partition from scan metadata at commit time.
+  children.push_back(std::make_shared<RowVector>(
       pool,
-      mergeRowIdType(),
-      rowIdNulls,
-      outputSize,
+      sinkType->childAt(children.size()),
+      nullptr,
+      size,
       std::vector<VectorPtr>{
-          std::move(filePath),
-          std::move(rowPosition),
-          BaseVector::createConstant(INTEGER(), partitionSpecId, outputSize, pool),
-          BaseVector::createConstant(VARCHAR(), std::string(""), outputSize, pool)});
-  outputChildren.push_back(std::move(operationVector));
-  outputChildren.push_back(std::move(rowId));
-  outputChildren.push_back(std::move(insertFromUpdateVector));
-
-  return std::make_shared<RowVector>(
-      pool, normalizedMergeType(dataType), nullptr, outputSize, std::move(outputChildren));
+          input->childAt(*options.filePathColumnIndex),
+          input->childAt(*options.rowPositionColumnIndex),
+          BaseVector::createConstant(INTEGER(), partitionSpecId, size, pool),
+          BaseVector::createConstant(VARCHAR(), std::string(""), size, pool)}));
+  children.push_back(std::move(reinsert));
+  return std::make_shared<RowVector>(pool, sinkType, nullptr, size, std::move(children));
 }
 
 } // namespace
@@ -472,8 +330,8 @@ IcebergWriter::IcebergWriter(
       operationId_,
       spec,
       field_,
-      toVeloxWriteKind(writeOptions_.writeMode),
-      toVeloxExistingDeletionVectors(writeOptions_.existingDeletionVectors),
+      writeOptions_.writeMode,
+      std::move(writeOptions_.existingDeletionVectors),
       pool_.get());
   switch (writeOptions_.writeMode) {
     case IcebergWriteMode::kData:
@@ -486,18 +344,23 @@ IcebergWriter::IcebergWriter(
           icebergConfig);
       break;
     case IcebergWriteMode::kDeletionVector:
+      sinkInputType_ = ROW({"file_path", "pos"}, {VARCHAR(), BIGINT()});
       dataSink_ = std::make_unique<IcebergDeletionVectorSink>(
-          ROW({"file_path", "pos"}, {VARCHAR(), BIGINT()}),
+          sinkInputType_,
           std::move(insertTableHandle),
           connectorQueryCtx_.get(),
           facebook::velox::connector::CommitStrategy::kNoCommit,
           connectorConfig_);
       break;
+    case IcebergWriteMode::kPositionDelete:
+      VELOX_UNSUPPORTED("Gluten writes position deletes as deletion vectors");
     case IcebergWriteMode::kMerge: {
       std::vector<column_index_t> targetColumnChannels(rowType_->size());
       std::iota(targetColumnChannels.begin(), targetColumnChannels.end(), 0);
+      VELOX_USER_CHECK_EQ(writeOptions_.dataColumnIndices.size(), rowType_->size());
+      sinkInputType_ = normalizedMergeType(rowType_);
       dataSink_ = std::make_unique<IcebergMergeSink>(
-          normalizedMergeType(rowType_),
+          sinkInputType_,
           std::move(insertTableHandle),
           connectorQueryCtx_.get(),
           facebook::velox::connector::CommitStrategy::kNoCommit,
@@ -513,33 +376,34 @@ IcebergWriter::IcebergWriter(
 }
 
 void IcebergWriter::write(const VeloxColumnarBatch& batch) {
-  auto inputRowVector = batch.getRowVector();
-  RowVectorPtr normalizedInput;
-  switch (writeOptions_.writeMode) {
-    case IcebergWriteMode::kData: {
-      auto inputRowType = asRowType(inputRowVector->type());
-      if (writeOptions_.dataColumnIndices.empty() && inputRowType->size() != rowType_->size()) {
-        VELOX_USER_CHECK_GE(
-            inputRowType->size(),
-            rowType_->size() + 1,
-            "Legacy Iceberg write input does not contain enough data columns");
-        IcebergNativeWriteOptions legacyOptions;
-        legacyOptions.dataColumnIndices.resize(rowType_->size());
-        std::iota(legacyOptions.dataColumnIndices.begin(), legacyOptions.dataColumnIndices.end(), 1);
-        normalizedInput = selectDataColumns(inputRowVector, rowType_, legacyOptions, pool_.get());
-      } else {
-        normalizedInput = selectDataColumns(inputRowVector, rowType_, writeOptions_, pool_.get());
-      }
-      break;
-    }
-    case IcebergWriteMode::kDeletionVector:
-      normalizedInput = normalizeDeletionVectorInput(inputRowVector, writeOptions_, pool_.get());
-      break;
-    case IcebergWriteMode::kMerge:
-      normalizedInput = normalizeMergeInput(inputRowVector, rowType_, writeOptions_, partitionSpecId_, pool_.get());
-      break;
+  const auto& input = batch.getRowVector();
+  if (writeOptions_.writeMode == IcebergWriteMode::kData) {
+    const auto& children = input->children();
+    // Copy-on-write plans prefix the data columns with the row operation.
+    const size_t offset = children.size() == rowType_->size() ? 0 : 1;
+    VELOX_USER_CHECK_GE(children.size(), offset + rowType_->size());
+    auto begin = children.begin() + offset;
+    dataSink_->appendData(std::make_shared<RowVector>(
+        pool_.get(), rowType_, input->nulls(), input->size(), std::vector<VectorPtr>(begin, begin + rowType_->size())));
+    return;
   }
-  dataSink_->appendData(std::move(normalizedInput));
+
+  if (!inputValidated_) {
+    validateMutationInput(asRowType(input->type()), writeOptions_);
+    inputValidated_ = true;
+  }
+  if (writeOptions_.writeMode == IcebergWriteMode::kDeletionVector) {
+    dataSink_->appendData(std::make_shared<RowVector>(
+        pool_.get(),
+        sinkInputType_,
+        input->nulls(),
+        input->size(),
+        std::vector<VectorPtr>{
+            input->childAt(*writeOptions_.filePathColumnIndex),
+            input->childAt(*writeOptions_.rowPositionColumnIndex)}));
+  } else {
+    dataSink_->appendData(normalizeMergeInput(input, sinkInputType_, writeOptions_, partitionSpecId_, pool_.get()));
+  }
 }
 
 std::vector<std::string> IcebergWriter::commit() {
@@ -579,10 +443,7 @@ IcebergNativeWriteOptions parseIcebergNativeWriteInfo(const gluten::IcebergNativ
       VELOX_USER_FAIL("Unknown Iceberg native write mode {}", static_cast<int32_t>(writeInfo.write_mode()));
   }
 
-  options.dataColumnIndices.reserve(writeInfo.data_column_indices_size());
-  for (const auto index : writeInfo.data_column_indices()) {
-    options.dataColumnIndices.push_back(index);
-  }
+  options.dataColumnIndices.assign(writeInfo.data_column_indices().begin(), writeInfo.data_column_indices().end());
   if (writeInfo.has_operation_column_index()) {
     options.operationColumnIndex = writeInfo.operation_column_index();
   }
@@ -594,13 +455,14 @@ IcebergNativeWriteOptions parseIcebergNativeWriteInfo(const gluten::IcebergNativ
   }
   options.existingDeletionVectors.reserve(writeInfo.existing_deletion_vectors_size());
   for (const auto& descriptor : writeInfo.existing_deletion_vectors()) {
-    options.existingDeletionVectors.push_back(
-        {descriptor.referenced_data_file(),
-         descriptor.puffin_path(),
-         descriptor.content_offset(),
-         descriptor.content_length(),
-         descriptor.record_count(),
-         descriptor.file_size_in_bytes()});
+    options.existingDeletionVectors.emplace(
+        descriptor.referenced_data_file(),
+        ExistingDeletionVector{
+            descriptor.puffin_path(),
+            descriptor.content_offset(),
+            descriptor.content_length(),
+            descriptor.record_count(),
+            descriptor.file_size_in_bytes()});
   }
   return options;
 }
