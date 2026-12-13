@@ -16,6 +16,7 @@
  */
 package org.apache.gluten.extension
 
+import org.apache.gluten.backendsapi.BackendsApiManager
 import org.apache.gluten.config.{GlutenConfig, GlutenIcebergConfig}
 import org.apache.gluten.execution._
 import org.apache.gluten.extension.columnar.heuristic.HeuristicTransform
@@ -93,6 +94,19 @@ case class OffloadIcebergWriteToDataSourceV2() extends OffloadSingleNode {
   }
 }
 
+case class OffloadIcebergWriteDelta() extends OffloadSingleNode {
+  override def offload(plan: SparkPlan): SparkPlan = {
+    if (!GlutenIcebergConfig.get.enableNativeWrite) {
+      return plan
+    }
+    plan match {
+      case delta: WriteDeltaExec if BackendsApiManager.getSettings.enableEnhancedFeatures() =>
+        VeloxIcebergWriteDeltaExec(delta).getOrElse(delta)
+      case other => other
+    }
+  }
+}
+
 object OffloadIcebergWrite {
   def inject(injector: Injector): Unit = {
     // Inject legacy rule.
@@ -103,6 +117,7 @@ object OffloadIcebergWrite {
           OffloadIcebergReplaceData(),
           OffloadIcebergOverwrite(),
           OffloadIcebergOverwritePartitionsDynamic(),
+          OffloadIcebergWriteDelta(),
           OffloadIcebergWriteToDataSourceV2()
         )
         HeuristicTransform.Simple(
