@@ -1,0 +1,36 @@
+diff --git a/velox/connectors/hive/iceberg/IcebergDeletionVectorSink.cpp b/velox/connectors/hive/iceberg/IcebergDeletionVectorSink.cpp
+index 3e49dab..0d9b860 100644
+--- a/velox/connectors/hive/iceberg/IcebergDeletionVectorSink.cpp
++++ b/velox/connectors/hive/iceberg/IcebergDeletionVectorSink.cpp
+@@ -21,2 +21,3 @@
+
++#include <folly/ScopeGuard.h>
+ #include <folly/json.h>
+@@ -24,2 +25,3 @@
+ #include "velox/common/base/Exceptions.h"
++#include "velox/common/file/FileSystems.h"
+ #include "velox/connectors/hive/HiveConfig.h"
+@@ -317,3 +319,14 @@ bool IcebergDeletionVectorSink::finish() {
+   }
+-  finished_ = true;
++  // A failed finish returns no commit messages for the caller to clean up.
++  std::vector<std::string> created;
++  created.reserve(perFile_.size());
++  SCOPE_FAIL {
++    for (const auto& path : created) {
++      try {
++        filesystems::getFileSystem(path, hiveConfig_->config())->remove(path);
++      } catch (const std::exception& e) {
++        LOG(WARNING) << "Failed to remove " << path << ": " << e.what();
++      }
++    }
++  };
+   // Memory pool used to stage puffin bytes for the FileSink::write call.
+@@ -356,2 +369,3 @@ bool IcebergDeletionVectorSink::finish() {
+         sink, "Failed to create file sink for Puffin file: {}", puffinPath);
++    created.push_back(puffinPath);
+
+@@ -381,2 +395,3 @@ bool IcebergDeletionVectorSink::finish() {
+   }
++  finished_ = true;
+   return true;
