@@ -25,7 +25,6 @@ import org.apache.spark.sql.connector.metric.CustomTaskMetric
 import org.apache.spark.sql.connector.write.{DataWriter, WriterCommitMessage}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-import com.fasterxml.jackson.databind.{DeserializationFeature, ObjectMapper}
 import org.apache.iceberg._
 import org.apache.iceberg.spark.source.IcebergWriteUtil
 
@@ -38,11 +37,6 @@ case class IcebergColumnarBatchDataWriter(
   extends DataWriter[ColumnarBatch]
   with Logging {
 
-  private val mapper = {
-    val mapper = new ObjectMapper()
-    mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
-  }
-
   override def write(batch: ColumnarBatch): Unit = {
     // Pass the original batch to native code
     // The native code will use the schema (writeSchema) we provided during initialization
@@ -53,7 +47,8 @@ case class IcebergColumnarBatchDataWriter(
   }
 
   override def commit: WriterCommitMessage = {
-    val dataFiles = jniWrapper.commit(writer).map(d => parseDataFile(d, partitionSpec, sortOrder))
+    val dataFiles = jniWrapper.commit(writer).map(
+      d => DataFileJson.fromJson(d).toDataFile(partitionSpec, getFileFormat, sortOrder))
     IcebergWriteUtil.commitDataFiles(dataFiles)
   }
 
@@ -63,20 +58,6 @@ case class IcebergColumnarBatchDataWriter(
 
   override def close(): Unit = {
     logDebug("Close the ColumnarBatchDataWriter")
-  }
-
-  private def parseDataFile(json: String, spec: PartitionSpec, sortOrder: SortOrder): DataFile = {
-    val dataFile = mapper.readValue(json, classOf[DataFileJson])
-    val builder = DataFiles
-      .builder(spec)
-      .withPath(dataFile.path)
-      .withFormat(getFileFormat)
-      .withFileSizeInBytes(dataFile.fileSizeInBytes)
-      .withPartition(PartitionDataJson.fromJson(dataFile.partitionDataJson, partitionSpec))
-      .withMetrics(dataFile.metrics.metrics())
-      .withSplitOffsets(dataFile.splitOffsets)
-      .withSortOrder(sortOrder)
-    builder.build()
   }
 
   private def getFileFormat: FileFormat = {

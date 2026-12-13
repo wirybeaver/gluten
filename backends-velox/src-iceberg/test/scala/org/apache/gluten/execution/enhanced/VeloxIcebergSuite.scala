@@ -16,15 +16,16 @@
  */
 package org.apache.gluten.execution.enhanced
 
+import org.apache.gluten.config.{GlutenConfig, GlutenIcebergConfig}
 import org.apache.gluten.config.GlutenConfig.COLUMNAR_PARQUET_WRITE_BLOCK_SIZE
-import org.apache.gluten.config.GlutenIcebergConfig
 import org.apache.gluten.config.VeloxConfig.{MAX_TARGET_FILE_SIZE_SESSION, PARQUET_DICT_SIZE_BYTES, PARQUET_PAGE_SIZE_BYTES}
 import org.apache.gluten.execution._
+import org.apache.gluten.substrait.rel.LocalFilesNode
 import org.apache.gluten.tags.EnhancedFeaturesTest
 
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec}
-import org.apache.spark.sql.execution.datasources.v2.AppendDataExec
+import org.apache.spark.sql.execution.datasources.v2.{AppendDataExec, WriteDeltaExec}
 import org.apache.spark.sql.execution.streaming.MemoryStream
 import org.apache.spark.sql.gluten.TestUtils
 
@@ -1064,5 +1065,153 @@ class VeloxIcebergSuite extends IcebergSuite {
         spark.sql("SELECT * FROM iceberg_write_switch_tbl ORDER BY a"),
         Seq(Row(1, "hello"), Row(2, "world")))
     }
+  }
+
+  test("read Spark deletion vector and union it in a native delete") {
+    withTable("iceberg_dv_delete") {
+      createV3Table("iceberg_dv_delete")
+      withSQLConf(GlutenConfig.GLUTEN_ENABLED.key -> "false") {
+        Seq((1, "a"), (2, "b"), (3, "c"), (4, "d")).toDF("id", "data")
+          .coalesce(1).writeTo("iceberg_dv_delete").append()
+        spark.sql("DELETE FROM iceberg_dv_delete WHERE id = 1")
+      }
+
+      val nativeDelete = spark.sql("DELETE FROM iceberg_dv_delete WHERE id = 2")
+      checkGlutenPlan[VeloxIcebergWriteDeltaExec](nativeDelete)
+      checkAnswer(
+        spark.sql("SELECT * FROM iceberg_dv_delete ORDER BY id"),
+        Seq(Row(3, "c"), Row(4, "d")))
+
+      checkAnswer(
+        spark.sql("""
+                    |SELECT file_format, record_count
+                    |FROM default.iceberg_dv_delete.delete_files
+                    |""".stripMargin),
+        Seq(Row("PUFFIN", 2L))
+      )
+    }
+  }
+
+  test("native merge inserts into an empty target") {
+    withTable("iceberg_dv_empty") {
+      createV3Table("iceberg_dv_empty")
+      val merge = spark.sql("""
+                              |MERGE INTO iceberg_dv_empty target
+                              |USING (SELECT 1 AS id, 'inserted' AS data) source
+                              |ON target.id = source.id
+                              |WHEN MATCHED THEN UPDATE SET data = source.data
+                              |WHEN NOT MATCHED THEN INSERT (id, data)
+                              |VALUES (source.id, source.data)
+                              |""".stripMargin)
+      checkGlutenPlan[VeloxIcebergWriteDeltaExec](merge)
+      checkAnswer(spark.table("iceberg_dv_empty"), Seq(Row(1, "inserted")))
+    }
+  }
+
+  test("mutation falls back for position deletes retained after a V3 upgrade") {
+    withTable("iceberg_dv_upgrade") {
+      spark.sql("""
+                  |CREATE TABLE iceberg_dv_upgrade (id INT, data STRING) USING iceberg
+                  |TBLPROPERTIES ('format-version' = '2', 'write.delete.mode' = 'merge-on-read')
+                  |""".stripMargin)
+      withSQLConf(GlutenConfig.GLUTEN_ENABLED.key -> "false") {
+        Seq((1, "a"), (2, "b"), (3, "c")).toDF("id", "data")
+          .coalesce(1).writeTo("iceberg_dv_upgrade").append()
+        spark.sql("DELETE FROM iceberg_dv_upgrade WHERE id = 1")
+      }
+      spark.sql("ALTER TABLE iceberg_dv_upgrade SET TBLPROPERTIES ('format-version' = '3')")
+      val delete = spark.sql("DELETE FROM iceberg_dv_upgrade WHERE id = 2")
+      checkSparkPlan[WriteDeltaExec](delete)
+      checkAnswer(spark.table("iceberg_dv_upgrade"), Seq(Row(3, "c")))
+    }
+  }
+
+  test("native update and merge commit data and deletion vectors") {
+    withTable("iceberg_dv_mutation") {
+      createV3Table("iceberg_dv_mutation")
+      spark.sql("""
+                  |ALTER TABLE iceberg_dv_mutation SET TBLPROPERTIES
+                  |('write.parquet.compression-codec' = 'GZIP')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO iceberg_dv_mutation VALUES (1, 'a'), (2, 'b')")
+
+      val update = spark.sql("UPDATE iceberg_dv_mutation SET data = 'updated' WHERE id = 1")
+      checkGlutenPlan[VeloxIcebergWriteDeltaExec](update)
+
+      withTempView("iceberg_dv_source") {
+        Seq((2, "merged"), (3, "inserted")).toDF("id", "data").createOrReplaceTempView(
+          "iceberg_dv_source")
+        val merge = spark.sql("""
+                                |MERGE INTO iceberg_dv_mutation target
+                                |USING iceberg_dv_source source
+                                |ON target.id = source.id
+                                |WHEN MATCHED THEN UPDATE SET data = source.data
+                                |WHEN NOT MATCHED THEN INSERT (id, data)
+                                |VALUES (source.id, source.data)
+                                |""".stripMargin)
+        checkGlutenPlan[VeloxIcebergWriteDeltaExec](merge)
+      }
+
+      checkAnswer(
+        spark.sql("SELECT * FROM iceberg_dv_mutation ORDER BY id"),
+        Seq(Row(1, "updated"), Row(2, "merged"), Row(3, "inserted")))
+    }
+  }
+
+  test("native deletion vectors preserve partitions and filter split ranges") {
+    withTable("iceberg_dv_partitioned") {
+      spark.sql("""
+                  |CREATE TABLE iceberg_dv_partitioned (id INT, data STRING, p INT)
+                  |USING iceberg
+                  |PARTITIONED BY (p)
+                  |TBLPROPERTIES (
+                  |  'format-version' = '3',
+                  |  'write.delete.mode' = 'merge-on-read',
+                  |  'write.update.mode' = 'merge-on-read',
+                  |  'write.distribution-mode' = 'none',
+                  |  'write.parquet.compression-codec' = 'uncompressed',
+                  |  'read.split.target-size' = '1024',
+                  |  'read.split.open-file-cost' = '0',
+                  |  'write.parquet.row-group-size-bytes' = '1024')
+                  |""".stripMargin)
+      withSQLConf(GlutenConfig.GLUTEN_ENABLED.key -> "false") {
+        spark.range(0, 2000, 1, 1)
+          .selectExpr(
+            "cast(id as int) as id",
+            "sha2(cast(id as string), 256) as data",
+            "cast(id % 2 as int) as p")
+          .sortWithinPartitions("p", "id")
+          .writeTo("iceberg_dv_partitioned")
+          .append()
+      }
+
+      val delete = spark.sql("DELETE FROM iceberg_dv_partitioned WHERE id IN (10, 1800, 1801)")
+      checkGlutenPlan[VeloxIcebergWriteDeltaExec](delete)
+      val update = spark.sql("UPDATE iceberg_dv_partitioned SET p = 2 WHERE id = 9")
+      checkGlutenPlan[VeloxIcebergWriteDeltaExec](update)
+
+      val read = spark.sql("SELECT id, p FROM iceberg_dv_partitioned")
+      checkAnswer(
+        read,
+        (0 until 2000).filterNot(Set(10, 1800, 1801))
+          .map(id => Row(id, if (id == 9) 2 else id % 2)))
+      val scan = getExecutedPlan(read).collectFirst { case s: IcebergScanTransformer => s }.get
+      val paths = scan.getSplitInfos.collect { case files: LocalFilesNode => files }.flatMap(
+        _.getPaths.asScala)
+      assert(paths.distinct.size < paths.size, "Expected multiple splits of the same data file")
+    }
+  }
+
+  private def createV3Table(table: String): Unit = {
+    spark.sql(s"""
+                 |CREATE TABLE $table (id INT, data STRING)
+                 |USING iceberg
+                 |TBLPROPERTIES (
+                 |  'format-version' = '3',
+                 |  'write.delete.mode' = 'merge-on-read',
+                 |  'write.update.mode' = 'merge-on-read',
+                 |  'write.merge.mode' = 'merge-on-read'
+                 |)
+                 |""".stripMargin)
   }
 }

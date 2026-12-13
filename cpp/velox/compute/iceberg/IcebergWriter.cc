@@ -17,15 +17,20 @@
 
 #include "IcebergWriter.h"
 
+#include <numeric>
+
+#include "IcebergNativeWriteInfo.pb.h"
 #include "IcebergNestedField.pb.h"
 #include "IcebergPartitionSpec.pb.h"
 #include "compute/ProtobufUtils.h"
-#include "compute/VeloxBackend.h"
 #include "compute/iceberg/IcebergFormat.h"
 #include "config/VeloxConfig.h"
 #include "utils/ConfigExtractor.h"
+#include "velox/common/base/Exceptions.h"
 #include "velox/connectors/hive/iceberg/IcebergDataSink.h"
-#include "velox/connectors/hive/iceberg/IcebergDeleteFile.h"
+#include "velox/connectors/hive/iceberg/IcebergDeletionVectorSink.h"
+#include "velox/connectors/hive/iceberg/IcebergMergeSink.h"
+#include "velox/vector/DecodedVector.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::connector::hive;
@@ -125,6 +130,8 @@ std::shared_ptr<IcebergInsertTableHandle> createIcebergInsertTableHandle(
     const std::string& operationId,
     std::shared_ptr<const IcebergPartitionSpec> spec,
     const parquet::ParquetFieldId& nestedField,
+    IcebergInsertTableHandle::WriteKind writeKind,
+    std::unordered_map<std::string, IcebergInsertTableHandle::ExistingDeletionVector> existingDeletionVectors,
     facebook::velox::memory::MemoryPool* pool) {
   std::vector<std::shared_ptr<const iceberg::IcebergColumnHandle>> columnHandles;
 
@@ -159,7 +166,6 @@ std::shared_ptr<IcebergInsertTableHandle> createIcebergInsertTableHandle(
       std::make_shared<connector::hive::LocationHandle>(
           outputDirectoryPath, outputDirectoryPath, connector::hive::LocationHandle::TableType::kExisting);
   const std::unordered_map<std::string, std::string> serdeParameters;
-  auto writeKind = connector::hive::iceberg::IcebergInsertTableHandle::WriteKind::kData;
   return std::make_shared<connector::hive::iceberg::IcebergInsertTableHandle>(
       columnHandles,
       locationHandle,
@@ -168,8 +174,85 @@ std::shared_ptr<IcebergInsertTableHandle> createIcebergInsertTableHandle(
       compressionKind,
       serdeParameters,
       writeKind,
-      std::unordered_map<std::string, connector::hive::iceberg::IcebergInsertTableHandle::ExistingDeletionVector>{},
+      std::move(existingDeletionVectors),
       fileNameGenerator);
+}
+
+// Spark's RowDeltaUtils operation codes. Iceberg requests UPDATE as DELETE + INSERT.
+constexpr int32_t kSparkDeleteOperation = 1;
+constexpr int32_t kSparkInsertOperation = 3;
+constexpr int32_t kSparkReinsertOperation = 4;
+
+RowTypePtr normalizedMergeType(const RowTypePtr& dataType) {
+  auto outputNames = dataType->names();
+  outputNames.emplace_back("operation");
+  outputNames.emplace_back("row_id");
+  outputNames.emplace_back("insert_from_update");
+  auto outputTypes = dataType->children();
+  outputTypes.emplace_back(TINYINT());
+  outputTypes.emplace_back(
+      ROW({"file_path", "pos", "spec_id", "partition_data"}, {VARCHAR(), BIGINT(), INTEGER(), VARCHAR()}));
+  outputTypes.emplace_back(TINYINT());
+  return ROW(std::move(outputNames), std::move(outputTypes));
+}
+
+void validateMutationInput(const RowTypePtr& inputType, const gluten::IcebergNativeWriteOptions& options) {
+  VELOX_USER_CHECK(
+      options.operationColumnIndex.has_value() && options.filePathColumnIndex.has_value() &&
+          options.rowPositionColumnIndex.has_value(),
+      "Iceberg mutation write requires operation, file-path, and row-position channels");
+  VELOX_USER_CHECK(
+      inputType->childAt(*options.operationColumnIndex)->isInteger(), "Spark row operation must be INTEGER");
+  VELOX_USER_CHECK(inputType->childAt(*options.filePathColumnIndex)->isVarchar(), "File path must be VARCHAR");
+  VELOX_USER_CHECK(inputType->childAt(*options.rowPositionColumnIndex)->isBigint(), "Row position must be BIGINT");
+}
+
+RowVectorPtr normalizeMergeInput(
+    const RowVectorPtr& input,
+    const RowTypePtr& sinkType,
+    const gluten::IcebergNativeWriteOptions& options,
+    int32_t partitionSpecId,
+    memory::MemoryPool* pool) {
+  const auto size = input->size();
+  DecodedVector operations(*input->childAt(*options.operationColumnIndex));
+  auto operation = BaseVector::create<FlatVector<int8_t>>(TINYINT(), size, pool);
+  auto reinsert = BaseVector::create<FlatVector<int8_t>>(TINYINT(), size, pool);
+  for (vector_size_t row = 0; row < size; ++row) {
+    const auto op = operations.valueAt<int32_t>(row);
+    switch (op) {
+      case kSparkDeleteOperation:
+        operation->set(row, IcebergMergeSink::kDeleteOperationNumber);
+        break;
+      case kSparkInsertOperation:
+      case kSparkReinsertOperation:
+        operation->set(row, IcebergMergeSink::kInsertOperationNumber);
+        break;
+      default:
+        VELOX_USER_FAIL("Unsupported Spark row operation {} at row {}", op, row);
+    }
+    reinsert->set(row, op == kSparkReinsertOperation);
+  }
+
+  // IcebergMergeSink selects rows by operation. Share the original columns with both sub-sinks.
+  std::vector<VectorPtr> children;
+  children.reserve(sinkType->size());
+  for (auto channel : options.dataColumnIndices) {
+    children.push_back(input->childAt(channel));
+  }
+  children.push_back(std::move(operation));
+  // Gluten restores the partition from scan metadata at commit time.
+  children.push_back(std::make_shared<RowVector>(
+      pool,
+      sinkType->childAt(children.size()),
+      nullptr,
+      size,
+      std::vector<VectorPtr>{
+          input->childAt(*options.filePathColumnIndex),
+          input->childAt(*options.rowPositionColumnIndex),
+          BaseVector::createConstant(INTEGER(), partitionSpecId, size, pool),
+          BaseVector::createConstant(VARCHAR(), std::string(""), size, pool)}));
+  children.push_back(std::move(reinsert));
+  return std::make_shared<RowVector>(pool, sinkType, nullptr, size, std::move(children));
 }
 
 } // namespace
@@ -187,7 +270,8 @@ IcebergWriter::IcebergWriter(
     const gluten::IcebergNestedField& field,
     const std::unordered_map<std::string, std::string>& sparkConfs,
     std::shared_ptr<facebook::velox::memory::MemoryPool> memoryPool,
-    std::shared_ptr<facebook::velox::memory::MemoryPool> connectorPool)
+    std::shared_ptr<facebook::velox::memory::MemoryPool> connectorPool,
+    IcebergNativeWriteOptions writeOptions)
     : rowType_(rowType),
       field_(convertToIcebergNestedField(field)),
       partitionId_(partitionId),
@@ -195,7 +279,12 @@ IcebergWriter::IcebergWriter(
       operationId_(operationId),
       pool_(memoryPool),
       connectorPool_(connectorPool),
+      writeOptions_(std::move(writeOptions)),
+      partitionSpecId_(spec->specId),
       createTimeNs_(getCurrentTimeNano()) {
+  if (writeOptions_.writeMode != IcebergWriteMode::kData) {
+    VELOX_USER_CHECK_EQ(format, 1, "Iceberg deletion-vector writes require Parquet data files");
+  }
   auto veloxCfg =
       std::make_shared<facebook::velox::config::ConfigBase>(std::unordered_map<std::string, std::string>(sparkConfs));
   connectorSessionProperties_ = createHiveConnectorSessionConfig(veloxCfg);
@@ -231,50 +320,100 @@ IcebergWriter::IcebergWriter(
       0,
       "");
   auto icebergConfig = std::make_shared<facebook::velox::connector::hive::iceberg::IcebergConfig>(veloxCfg);
-  dataSink_ = std::make_unique<IcebergDataSink>(
+  auto insertTableHandle = createIcebergInsertTableHandle(
       rowType_,
-      createIcebergInsertTableHandle(
+      outputDirectory,
+      icebergFormatToVelox(format),
+      compressionKind,
+      partitionId_,
+      taskId_,
+      operationId_,
+      spec,
+      field_,
+      writeOptions_.writeMode,
+      std::move(writeOptions_.existingDeletionVectors),
+      pool_.get());
+  switch (writeOptions_.writeMode) {
+    case IcebergWriteMode::kData:
+      dataSink_ = std::make_unique<IcebergDataSink>(
           rowType_,
-          outputDirectory,
-          icebergFormatToVelox(format),
-          compressionKind,
-          partitionId_,
-          taskId_,
-          operationId_,
-          spec,
-          field_,
-          pool_.get()),
-      connectorQueryCtx_.get(),
-      facebook::velox::connector::CommitStrategy::kNoCommit,
-      connectorConfig_,
-      icebergConfig);
+          std::move(insertTableHandle),
+          connectorQueryCtx_.get(),
+          facebook::velox::connector::CommitStrategy::kNoCommit,
+          connectorConfig_,
+          icebergConfig);
+      break;
+    case IcebergWriteMode::kDeletionVector:
+      sinkInputType_ = ROW({"file_path", "pos"}, {VARCHAR(), BIGINT()});
+      dataSink_ = std::make_unique<IcebergDeletionVectorSink>(
+          sinkInputType_,
+          std::move(insertTableHandle),
+          connectorQueryCtx_.get(),
+          facebook::velox::connector::CommitStrategy::kNoCommit,
+          connectorConfig_);
+      break;
+    case IcebergWriteMode::kPositionDelete:
+      VELOX_UNSUPPORTED("Gluten writes position deletes as deletion vectors");
+    case IcebergWriteMode::kMerge: {
+      std::vector<column_index_t> targetColumnChannels(rowType_->size());
+      std::iota(targetColumnChannels.begin(), targetColumnChannels.end(), 0);
+      VELOX_USER_CHECK_EQ(writeOptions_.dataColumnIndices.size(), rowType_->size());
+      sinkInputType_ = normalizedMergeType(rowType_);
+      dataSink_ = std::make_unique<IcebergMergeSink>(
+          sinkInputType_,
+          std::move(insertTableHandle),
+          connectorQueryCtx_.get(),
+          facebook::velox::connector::CommitStrategy::kNoCommit,
+          connectorConfig_,
+          icebergConfig,
+          std::move(targetColumnChannels),
+          static_cast<column_index_t>(rowType_->size()),
+          static_cast<column_index_t>(rowType_->size() + 1),
+          static_cast<column_index_t>(rowType_->size() + 2));
+      break;
+    }
+  }
 }
 
 void IcebergWriter::write(const VeloxColumnarBatch& batch) {
-  auto inputRowVector = batch.getRowVector();
-  auto inputRowType = asRowType(inputRowVector->type());
-
-  const auto& children = inputRowVector->children();
-
-  std::vector<VectorPtr> dataColumns;
-  dataColumns.reserve(rowType_->size());
-
-  if (inputRowType->size() != rowType_->size()) {
-    dataColumns.insert(dataColumns.end(), children.begin() + 1, children.begin() + 1 + rowType_->size());
-  } else {
-    dataColumns.insert(dataColumns.end(), children.begin(), children.end());
+  const auto& input = batch.getRowVector();
+  if (writeOptions_.writeMode == IcebergWriteMode::kData) {
+    const auto& children = input->children();
+    // Copy-on-write plans prefix the data columns with the row operation.
+    const size_t offset = children.size() == rowType_->size() ? 0 : 1;
+    VELOX_USER_CHECK_GE(children.size(), offset + rowType_->size());
+    auto begin = children.begin() + offset;
+    dataSink_->appendData(std::make_shared<RowVector>(
+        pool_.get(), rowType_, input->nulls(), input->size(), std::vector<VectorPtr>(begin, begin + rowType_->size())));
+    return;
   }
 
-  auto rowVector = std::make_shared<RowVector>(
-      pool_.get(), rowType_, inputRowVector->nulls(), inputRowVector->size(), std::move(dataColumns));
-
-  dataSink_->appendData(rowVector);
+  if (!inputValidated_) {
+    validateMutationInput(asRowType(input->type()), writeOptions_);
+    inputValidated_ = true;
+  }
+  if (writeOptions_.writeMode == IcebergWriteMode::kDeletionVector) {
+    dataSink_->appendData(std::make_shared<RowVector>(
+        pool_.get(),
+        sinkInputType_,
+        input->nulls(),
+        input->size(),
+        std::vector<VectorPtr>{
+            input->childAt(*writeOptions_.filePathColumnIndex),
+            input->childAt(*writeOptions_.rowPositionColumnIndex)}));
+  } else {
+    dataSink_->appendData(normalizeMergeInput(input, sinkInputType_, writeOptions_, partitionSpecId_, pool_.get()));
+  }
 }
 
 std::vector<std::string> IcebergWriter::commit() {
-  auto finished = dataSink_->finish();
-  VELOX_CHECK(finished);
+  while (!dataSink_->finish()) {
+  }
   return dataSink_->close();
+}
+
+void IcebergWriter::abort() {
+  dataSink_->abort();
 }
 
 WriteStats IcebergWriter::writeStats() const {
@@ -286,6 +425,46 @@ WriteStats IcebergWriter::writeStats() const {
       sinkStats.numWrittenFiles,
       sinkStats.writeIOTimeUs * 1000,
       currentTimeNs - createTimeNs_};
+}
+
+IcebergNativeWriteOptions parseIcebergNativeWriteInfo(const gluten::IcebergNativeWriteInfo& writeInfo) {
+  IcebergNativeWriteOptions options;
+  switch (writeInfo.write_mode()) {
+    case gluten::ICEBERG_NATIVE_WRITE_MODE_DATA:
+      options.writeMode = IcebergWriteMode::kData;
+      break;
+    case gluten::ICEBERG_NATIVE_WRITE_MODE_DELETION_VECTOR:
+      options.writeMode = IcebergWriteMode::kDeletionVector;
+      break;
+    case gluten::ICEBERG_NATIVE_WRITE_MODE_MERGE:
+      options.writeMode = IcebergWriteMode::kMerge;
+      break;
+    default:
+      VELOX_USER_FAIL("Unknown Iceberg native write mode {}", static_cast<int32_t>(writeInfo.write_mode()));
+  }
+
+  options.dataColumnIndices.assign(writeInfo.data_column_indices().begin(), writeInfo.data_column_indices().end());
+  if (writeInfo.has_operation_column_index()) {
+    options.operationColumnIndex = writeInfo.operation_column_index();
+  }
+  if (writeInfo.has_file_path_column_index()) {
+    options.filePathColumnIndex = writeInfo.file_path_column_index();
+  }
+  if (writeInfo.has_row_position_column_index()) {
+    options.rowPositionColumnIndex = writeInfo.row_position_column_index();
+  }
+  options.existingDeletionVectors.reserve(writeInfo.existing_deletion_vectors_size());
+  for (const auto& descriptor : writeInfo.existing_deletion_vectors()) {
+    options.existingDeletionVectors.emplace(
+        descriptor.referenced_data_file(),
+        ExistingDeletionVector{
+            descriptor.puffin_path(),
+            descriptor.content_offset(),
+            descriptor.content_length(),
+            descriptor.record_count(),
+            descriptor.file_size_in_bytes()});
+  }
+  return options;
 }
 
 std::shared_ptr<const iceberg::IcebergPartitionSpec>
