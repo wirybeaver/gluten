@@ -67,7 +67,7 @@ object GlutenIcebergSourceUtil {
   def hasVendedCredentials(sparkScan: Scan): Boolean =
     isSupportedScan(sparkScan) && hasVendedCredentials(getTable(sparkScan).io())
 
-  private def hasVendedCredentials(io: FileIO): Boolean = {
+  def hasVendedCredentials(io: FileIO): Boolean = {
     io match {
       case credentials: SupportsStorageCredentials if !credentials.credentials().isEmpty =>
         return true
